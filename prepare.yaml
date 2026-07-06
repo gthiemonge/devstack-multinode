@@ -1,0 +1,168 @@
+- hosts: hypervisor
+  become: true
+  vars:
+    ansible_python_interpreter: /usr/bin/python3
+    vm_count: 3
+  tasks:
+    - name: Download CentOS Stream 10 cloud image
+      ansible.builtin.get_url:
+        url: https://cloud.centos.org/centos/10-stream/x86_64/images/CentOS-Stream-GenericCloud-10-latest.x86_64.qcow2
+        dest: /var/lib/libvirt/images/CentOS-Stream-GenericCloud-10-latest.x86_64.qcow2
+
+    - name: Install libvirt and tools
+      ansible.builtin.package:
+        name:
+          - libvirt
+          - libvirt-client
+          - virt-install
+          - guestfs-tools
+          - python3-libvirt
+        state: present
+
+    - name: Enable and start libvirtd
+      ansible.builtin.service:
+        name: libvirtd
+        state: started
+        enabled: true
+
+    - name: Define the images storage pool
+      community.libvirt.virt_pool:
+        command: define
+        name: images
+        xml: |
+          <pool type='dir'>
+            <name>images</name>
+            <target>
+              <path>/var/lib/libvirt/images</path>
+            </target>
+          </pool>
+
+    - name: Start the images storage pool and enable autostart
+      community.libvirt.virt_pool:
+        state: active
+        autostart: true
+        name: images
+
+    - name: Generate SSH keypair for VM access
+      community.crypto.openssh_keypair:
+        path: /root/.ssh/devstack_key
+        type: ed25519
+        comment: devstack
+
+    - name: Copy cloud image as base for customization
+      ansible.builtin.copy:
+        src: /var/lib/libvirt/images/CentOS-Stream-GenericCloud-10-latest.x86_64.qcow2
+        dest: /var/lib/libvirt/images/devstack-base.qcow2
+        remote_src: true
+        force: false
+      register: base_image
+
+    - name: Customize the VM image
+      ansible.builtin.command:
+        cmd: >-
+          virt-customize
+          -a /var/lib/libvirt/images/devstack-base.qcow2
+          --ssh-inject root:file:/root/.ssh/devstack_key.pub
+          --root-password password:root
+          --selinux-relabel
+      when: base_image.changed
+
+    - name: Refresh images storage pool
+      community.libvirt.virt_pool:
+        command: refresh
+        name: images
+
+    - name: Create qcow2 volumes for VMs
+      ansible.builtin.command:
+        cmd: >-
+          virsh vol-create-as images
+          devstack{{ item }}.qcow2
+          100G
+          --format qcow2
+        creates: /var/lib/libvirt/images/devstack{{ item }}.qcow2
+      loop: "{{ range(1, vm_count + 1) | list }}"
+      register: vm_volumes
+
+    - name: Upload base image to VM volumes
+      ansible.builtin.command:
+        cmd: >-
+          virsh vol-upload
+          devstack{{ item.item }}.qcow2
+          /var/lib/libvirt/images/devstack-base.qcow2
+          --pool images
+      loop: "{{ vm_volumes.results }}"
+      when: item.changed
+
+    - name: Resize VM volumes to 100G
+      ansible.builtin.command:
+        cmd: >-
+          qemu-img resize
+          /var/lib/libvirt/images/devstack{{ item.item }}.qcow2
+          100G
+      loop: "{{ vm_volumes.results }}"
+      when: item.changed
+
+    - name: List existing VMs
+      community.libvirt.virt:
+        command: list_vms
+      register: existing_vms
+
+    - name: Create VMs with virt-install
+      ansible.builtin.command:
+        cmd: >-
+          virt-install
+          --name devstack{{ item }}
+          --memory 65536
+          --vcpus 32
+          --disk vol=images/devstack{{ item }}.qcow2
+          --network network=default
+          --os-variant centos-stream9
+          --import
+          --noautoconsole
+      loop: "{{ range(1, vm_count + 1) | list }}"
+      when: "'devstack' ~ item | string not in existing_vms.list_vms"
+
+    - name: Ensure VMs are running
+      community.libvirt.virt:
+        name: devstack{{ item }}
+        state: running
+      loop: "{{ range(1, vm_count + 1) | list }}"
+
+    - name: Wait for VMs to get an IP address
+      ansible.builtin.command:
+        cmd: virsh domifaddr devstack{{ item }}
+      register: vm_ip
+      until: vm_ip.stdout is search('\d+\.\d+\.\d+\.\d+')
+      retries: 30
+      delay: 10
+      changed_when: false
+      loop: "{{ range(1, vm_count + 1) | list }}"
+
+    - name: Build VM inventory
+      ansible.builtin.copy:
+        dest: "{{ playbook_dir }}/inventory.ini"
+        content: |
+          [devstack]
+          {% for result in vm_ip.results %}
+          devstack{{ result.item }} ansible_host={{ result.stdout | regex_search('\d+\.\d+\.\d+\.\d+') }}
+          {% endfor %}
+
+          [devstack:vars]
+          ansible_user=root
+          ansible_ssh_private_key_file={{ playbook_dir }}/devstack_key
+          ansible_ssh_common_args=-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ProxyJump={{ inventory_hostname }}
+      delegate_to: localhost
+      become: false
+
+    - name: Fetch SSH private key
+      ansible.builtin.fetch:
+        src: /root/.ssh/devstack_key
+        dest: "{{ playbook_dir }}/devstack_key"
+        flat: true
+
+    - name: Set permissions on SSH private key
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/devstack_key"
+        mode: "0600"
+      delegate_to: localhost
+      become: false

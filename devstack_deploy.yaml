@@ -1,0 +1,33 @@
+- hosts: devstack
+  vars:
+    ansible_user: cloud-user
+  tasks:
+    - name: Ensure /opt/stack is owned by cloud-user
+      ansible.builtin.file:
+        path: /opt/stack
+        state: directory
+        owner: cloud-user
+        group: cloud-user
+        recurse: false
+      become: true
+
+    - name: Clone devstack
+      ansible.builtin.git:
+        repo: https://opendev.org/openstack/devstack
+        dest: /opt/stack/devstack
+        version: master
+
+    - name: Deploy local.conf
+      ansible.builtin.template:
+        src: templates/local.conf.j2
+        dest: /opt/stack/devstack/local.conf
+        owner: cloud-user
+        group: cloud-user
+
+    - name: Run stack.sh
+      ansible.builtin.shell:
+        cmd: exit 1
+        #cmd: ./stack.sh 2>&1 | tee /opt/stack/stack.sh.log
+        chdir: /opt/stack/devstack
+        creates: /opt/stack/devstack/.completed
+      become_user: cloud-user

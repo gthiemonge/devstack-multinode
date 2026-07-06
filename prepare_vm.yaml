@@ -1,0 +1,63 @@
+- hosts: devstack
+  gather_facts: true
+  tasks:
+    - name: Verify connectivity
+      ansible.builtin.ping:
+
+    - name: Display VM info
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} is reachable at {{ ansible_host }} running {{ ansible_distribution }} {{ ansible_distribution_version }}"
+
+    - name: Grow partition 2 to fill disk
+      ansible.builtin.command:
+        cmd: growpart /dev/vda 2
+      register: growpart_result
+      changed_when: "'CHANGED' in growpart_result.stdout"
+      failed_when: growpart_result.rc != 0 and 'NOCHANGE' not in growpart_result.stdout
+
+    - name: Grow XFS filesystem on /
+      ansible.builtin.command:
+        cmd: xfs_growfs /
+      register: xfs_result
+      changed_when: growpart_result.changed
+
+    - name: Set hostname
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Create cloud-user
+      ansible.builtin.user:
+        name: cloud-user
+        groups: wheel
+        append: true
+
+    - name: Read root authorized keys
+      ansible.builtin.slurp:
+        src: /root/.ssh/authorized_keys
+      register: root_authorized_keys
+
+    - name: Set up SSH authorized keys for cloud-user
+      ansible.posix.authorized_key:
+        user: cloud-user
+        key: "{{ root_authorized_keys.content | b64decode }}"
+        state: present
+
+    - name: Allow wheel group passwordless sudo
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/wheel-nopasswd
+        content: "%wheel ALL=(ALL) NOPASSWD: ALL\n"
+        mode: "0440"
+        validate: visudo -cf %s
+
+    - name: Install development tools
+      ansible.builtin.package:
+        name:
+          - ansible-core
+          - git
+          - gcc
+          - make
+          - golang
+          - vim
+          - bash-completion
+          - kernel-modules-extra
+        state: present
